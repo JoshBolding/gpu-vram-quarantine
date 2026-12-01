@@ -255,7 +255,7 @@ int main(int argc, char** argv)
                 "                      reading it back, for faults that leak over time (default 0)\n"
                 "  --verify-flush-mib N watchdog: write N MiB of scratch first so the read comes\n"
                 "                      from VRAM, not L2; -1 = 4x the card's L2 (default 0, off)\n"
-                "  --allow-clean      exit 0 instead of 4 when no fault is found\n"
+                "  --allow-clean       exit 0 instead of 4 when no fault is found\n"
                 "  --ready-file PATH   write a marker once the quarantine is active\n\n"
                 "Exit codes: 0 active, 2 CUDA error, 3 insufficient VRAM,\n"
                 "            4 no fault found (NOT a pass), 5 too many bad chunks\n");
@@ -575,10 +575,13 @@ int main(int argc, char** argv)
 
     if (verify_every > 0) {
         printf("watchdog     : re-checking held memory every %.0fs\n", verify_every);
-        if (flush_elems || verify_delay_ms > 0)
+        if (flush_elems)
             printf("               each pass writes %.0f MiB of scratch to push held memory\n"
-                   "               out of L2, then waits %d ms before reading it back\n",
-                   flush_elems * 4ULL / 1048576.0, verify_delay_ms);
+                   "               out of L2 before reading it back\n",
+                   flush_elems * 4ULL / 1048576.0);
+        if (verify_delay_ms > 0)
+            printf("               each pass waits %d ms between writing and reading\n",
+                   verify_delay_ms);
         if (have_temp)
             printf("               warns after %.0fs at >=%d C with no reproduction\n",
                    warn_after, hot_c);
