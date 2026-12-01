@@ -8,9 +8,21 @@ After=graphical-session.target
 Type=simple
 Environment=BAD_SERIAL=CHANGEME
 Environment=PILL=%h/gpu-vram-quarantine/vrampill
+# %t is $XDG_RUNTIME_DIR (/run/user/UID) for a user unit. Set it here so that
+# ExecStopPost below removes the same file the guard and the gate use.
+Environment=READY=%t/vrampill.ready
+# Uncomment on a machine where the card is never meant to be absent: a serial
+# that does not match (typo, card reporting a blank serial) then fails closed
+# instead of being treated as "card removed, nothing to quarantine".
+#Environment=REQUIRE_CARD=1
 ExecStart=%h/gpu-vram-quarantine/examples/systemd/vrampill-guard.sh
+# However vrampill ends (crash, SIGKILL, OOM), never leave a marker behind that
+# says a quarantine is active.
+ExecStopPost=-/bin/rm -f ${READY}
 Restart=on-failure
 RestartSec=30
+# Exit 5 (more bad chunks than --max-bad) will not change on a retry.
+RestartPreventExitStatus=5
 # Temperature-gated faults can need minutes of load to appear. Be generous.
 TimeoutStartSec=2400
 

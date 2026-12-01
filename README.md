@@ -220,14 +220,17 @@ make it *trustworthy* in the way a healthy card is.
 `examples/systemd/` has a working user-service setup: a guard that resolves the
 target GPU **by board serial** rather than index (indexes change when cards move
 slots), a readiness gate, and a drop-in that stops VRAM workloads from starting
-unless the quarantine is confirmed active.
+unless the quarantine is confirmed active, and stops them again if the holder
+ever dies.
 
 ```bash
 BAD_SERIAL=1234567890123 ./vrampill-guard.sh
 ```
 
-If the target serial is not installed, the guard writes the marker and exits 0, so
-removing the card does not block your services.
+If the target serial is not installed, the guard writes a `card-absent` marker and
+stays running, so removing the card does not block your services. A serial that
+is wrong looks the same, so on a machine where the card should always be there,
+set `REQUIRE_CARD=1` to fail closed instead. See `examples/systemd/README.md`.
 
 ## Evidence from the card this was built for
 

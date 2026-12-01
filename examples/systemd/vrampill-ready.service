@@ -1,9 +1,12 @@
 # Gate. Succeeds only once the quarantine is confirmed active. Anything that
 # fills VRAM should depend on THIS, not on vrampill.service directly.
+#
+# BindsTo: if vrampill.service stops for any reason, including exiting on its
+# own, this gate stops too, and so does everything bound to it.
 [Unit]
 Description=Gate: VRAM quarantine confirmed active
 After=vrampill.service
-Requires=vrampill.service
+BindsTo=vrampill.service
 
 [Service]
 Type=oneshot
