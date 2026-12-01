@@ -250,7 +250,17 @@ int main(int argc, char** argv)
     CK(cudaMemGetInfo(&freeB, &totalB));
 
     printf("=== vrampill ===\n");
+    // Print which physical card this is. --device is a CUDA index, and CUDA's
+    // default ordering is not nvidia-smi's, so the log must be able to show that
+    // the card searched is the card intended.
+    const unsigned char* u = (const unsigned char*)prop.uuid.bytes;
     printf("device       : %d (%s)\n", dev, prop.name);
+    printf("pci bus      : %08X:%02X:%02X.0\n",
+           prop.pciDomainID, prop.pciBusID, prop.pciDeviceID);
+    printf("uuid         : GPU-%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-"
+           "%02x%02x%02x%02x%02x%02x\n",
+           u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
+           u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
     printf("total VRAM   : %.2f GiB\n", totalB / 1073741824.0);
     printf("free VRAM    : %.2f GiB\n", freeB  / 1073741824.0);
     printf("chunk size   : %zu MiB\n", chunk_mib);
