@@ -180,6 +180,27 @@ static double now_s(void)
     return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
 }
 
+static void sleep_ms(int ms)
+{
+    if (ms <= 0) return;
+    struct timespec ts;
+    ts.tv_sec  = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);   // a signal cutting this short is fine; the loop checks g_stop
+}
+
+// The ready marker says "status=active" while this process holds the
+// quarantine. If the process leaves by any path other than the signal handler
+// below (a CUDA error in the watchdog returns 2 from main), the marker must not
+// outlive it, or anything that reads it would see a quarantine nobody holds.
+// Only a crash or SIGKILL can skip this; the systemd example covers that with
+// ExecStopPost.
+static const char* g_live_marker = NULL;
+static void drop_live_marker(void)
+{
+    if (g_live_marker) unlink(g_live_marker);
+}
+
 int main(int argc, char** argv)
 {
     int    dev         = 0;
@@ -193,6 +214,9 @@ int main(int argc, char** argv)
     int    verify_iters = 200;     // sweep iterations per watchdog pass
     double warn_after   = 3600.0;  // HOT seconds without reproduction before warning
     int    hot_c        = 60;      // at or above this, absence of the fault is meaningful
+    int    verify_delay_ms  = 0;   // watchdog: wait between write-back and read; 0 = off
+    int    verify_flush_mib = 0;   // watchdog: scratch written to push held memory out of L2;
+                                   // 0 = off, -1 = 4x the card's L2
     const char* ready_file = NULL;
 
     for (int i = 1; i < argc; i++) {
@@ -206,6 +230,8 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[i], "--verify-iters") && i + 1 < argc) verify_iters = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--warn-after") && i + 1 < argc) warn_after = atof(argv[++i]);
         else if (!strcmp(argv[i], "--hot-c") && i + 1 < argc) hot_c = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--verify-delay-ms") && i + 1 < argc) verify_delay_ms = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--verify-flush-mib") && i + 1 < argc) verify_flush_mib = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--allow-clean")) allow_clean = 1;
         else if (!strcmp(argv[i], "--ready-file") && i + 1 < argc) ready_file = argv[++i];
         else {
@@ -225,14 +251,23 @@ int main(int argc, char** argv)
                 "  --verify-iters N    sweep iterations per watchdog pass (default 200)\n"
                 "  --warn-after N      HOT seconds without reproduction before warning (default 3600)\n"
                 "  --hot-c N           temperature at or above which absence is meaningful (default 60)\n"
-                "  --allow-clean       exit 0 instead of 4 when no fault is found\n"
+                "  --verify-delay-ms N watchdog: wait this long between writing held memory and\n"
+                "                      reading it back, for faults that leak over time (default 0)\n"
+                "  --verify-flush-mib N watchdog: write N MiB of scratch first so the read comes\n"
+                "                      from VRAM, not L2; -1 = 4x the card's L2 (default 0, off)\n"
+                "  --allow-clean      exit 0 instead of 4 when no fault is found\n"
                 "  --ready-file PATH   write a marker once the quarantine is active\n\n"
                 "Exit codes: 0 active, 2 CUDA error, 3 insufficient VRAM,\n"
                 "            4 no fault found (NOT a pass), 5 too many bad chunks\n");
             return (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) ? 0 : 1;
         }
     }
+    if (verify_delay_ms < 0 || verify_flush_mib < -1) {
+        printf("--verify-delay-ms must be >= 0 and --verify-flush-mib >= -1\n");
+        return 1;
+    }
     if (ready_file) unlink(ready_file);
+    atexit(drop_live_marker);
 
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
@@ -454,6 +489,24 @@ int main(int argc, char** argv)
     cudaFree(d_hits); cudaFree(d_xor); cudaFree(d_idx);
     cudaFree(d_same); cudaFree(d_mism);
 
+    // Everything the watchdog needs is allocated now, while the card is still
+    // empty, and before the marker says "active". Allocating it later could fail
+    // on a card a workload has filled, and a watchdog that silently skips its
+    // checks when the card is busy and hot is worse than none.
+    unsigned int* d_verr  = NULL;
+    unsigned int* d_flush = NULL;
+    size_t flush_elems = 0;
+    if (verify_every > 0) {
+        CK(cudaMalloc(&d_verr, sizeof(unsigned int)));
+        size_t flush_bytes = (verify_flush_mib < 0)
+                           ? 4ULL * (size_t)prop.l2CacheSize
+                           : (size_t)verify_flush_mib * 1048576ULL;
+        if (flush_bytes) {
+            CK(cudaMalloc(&d_flush, flush_bytes));
+            flush_elems = flush_bytes / 4ULL;
+        }
+    }
+
     size_t f2 = 0, t2 = 0;
     cudaMemGetInfo(&f2, &t2);
 
@@ -506,6 +559,8 @@ int main(int argc, char** argv)
                 (long long)last_repro, (long long)(time(NULL) - last_repro),
                 hot_secs_no_repro, hot_c, gpu_temp_c(),
                 have_temp ? "nvml" : "unavailable");
+        fprintf(f, "verify_delay_ms=%d\nverify_flush_mib=%.1f\n",
+                verify_delay_ms, flush_elems * 4ULL / 1048576.0);
         for (int c = 0; c < nchunk; c++)
             if (seen[c])
                 fprintf(f, "bad_offset=0x%llX xor=0x%08X hits=%u state=%s\n",
@@ -515,10 +570,15 @@ int main(int argc, char** argv)
     };
 
     write_marker();
+    g_live_marker = ready_file;
     if (ready_file) printf("ready marker : %s\n", ready_file);
 
     if (verify_every > 0) {
         printf("watchdog     : re-checking held memory every %.0fs\n", verify_every);
+        if (flush_elems || verify_delay_ms > 0)
+            printf("               each pass writes %.0f MiB of scratch to push held memory\n"
+                   "               out of L2, then waits %d ms before reading it back\n",
+                   flush_elems * 4ULL / 1048576.0, verify_delay_ms);
         if (have_temp)
             printf("               warns after %.0fs at >=%d C with no reproduction\n",
                    warn_after, hot_c);
@@ -528,9 +588,6 @@ int main(int argc, char** argv)
     }
     printf("\nHolding until killed. Verify the rest of the card separately.\n");
     fflush(stdout);
-
-    unsigned int* d_verr = NULL;
-    CK(cudaMalloc(&d_verr, sizeof(unsigned int)));
 
     double next_verify = now_s() + verify_every;
 
@@ -543,13 +600,28 @@ int main(int argc, char** argv)
         // relocated this allocation, we would still own the virtual range but
         // no longer the defective physical page — and the fault would stop
         // appearing here while reappearing in memory handed to someone else.
+        //
+        // Two things can hide the fault from a re-check that the full-card
+        // search never runs into (issue #8, measured by pajitosingh):
+        //  - The held chunks are small enough to sit in L2 (6 MiB on a 3090,
+        //    64-72 MiB on Ada), so reading them straight back after writing
+        //    them tests the cache, not the defective cell. --verify-flush-mib
+        //    writes a scratch buffer in between to push them out to VRAM.
+        //  - A cell that leaks charge passes if it is read microseconds after
+        //    it was written. --verify-delay-ms gives it time. The search gets
+        //    both for free: it fills the whole card before checking, so every
+        //    word waits about one pass (~30 ms on a 3090) and is long gone
+        //    from L2.
         unsigned int total = 0;
         for (int it = 0; it < verify_iters && !g_stop; it++) {
             unsigned int pat  = pats[it % npat];
             int          mode = (it / npat) % 3;
             for (int c = 0; c < nchunk; c++)
                 if (seen[c]) kfill<<<blocks, threads>>>(chunk[c], celems[c], cbase[c], pat, mode);
+            if (flush_elems)
+                kfill<<<blocks, threads>>>(d_flush, flush_elems, 0, (unsigned int)it, 1);
             CK(cudaDeviceSynchronize());
+            sleep_ms(verify_delay_ms);
             CK(cudaMemset(d_verr, 0, sizeof(unsigned int)));
             for (int c = 0; c < nchunk; c++)
                 if (seen[c]) kverify<<<blocks, threads>>>(chunk[c], celems[c], cbase[c],
@@ -599,6 +671,7 @@ int main(int argc, char** argv)
     printf("\nsignal received, releasing quarantine.\n");
     if (ready_file) unlink(ready_file);
     cudaFree(d_verr);
+    cudaFree(d_flush);
     for (int c = 0; c < nchunk; c++) if (seen[c]) cudaFree(chunk[c]);
     return 0;
 }
