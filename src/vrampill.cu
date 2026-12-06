@@ -214,9 +214,9 @@ int main(int argc, char** argv)
     int    verify_iters = 200;     // sweep iterations per watchdog pass
     double warn_after   = 3600.0;  // HOT seconds without reproduction before warning
     int    hot_c        = 60;      // at or above this, absence of the fault is meaningful
-    int    verify_delay_ms  = 0;   // watchdog: wait between write-back and read; 0 = off
-    int    verify_flush_mib = 0;   // watchdog: scratch written to push held memory out of L2;
-                                   // 0 = off, -1 = 4x the card's L2
+    int    verify_delay_ms  = 30;  // watchdog: wait between write-back and read; 0 = off
+    int    verify_flush_mib = -1;  // watchdog: scratch written to push held memory out of L2;
+                                   // 0 = off, -1 = 4x the card's L2 (issue #8)
     const char* ready_file = NULL;
 
     for (int i = 1; i < argc; i++) {
@@ -252,9 +252,9 @@ int main(int argc, char** argv)
                 "  --warn-after N      HOT seconds without reproduction before warning (default 3600)\n"
                 "  --hot-c N           temperature at or above which absence is meaningful (default 60)\n"
                 "  --verify-delay-ms N watchdog: wait this long between writing held memory and\n"
-                "                      reading it back, for faults that leak over time (default 0)\n"
+                "                      reading it back, for faults that leak over time (default 30)\n"
                 "  --verify-flush-mib N watchdog: write N MiB of scratch first so the read comes\n"
-                "                      from VRAM, not L2; -1 = 4x the card's L2 (default 0, off)\n"
+                "                      from VRAM, not L2; -1 = 4x the card's L2, 0 = off (default -1)\n"
                 "  --allow-clean       exit 0 instead of 4 when no fault is found\n"
                 "  --ready-file PATH   write a marker once the quarantine is active\n\n"
                 "Exit codes: 0 active, 2 CUDA error, 3 insufficient VRAM,\n"
@@ -634,6 +634,10 @@ int main(int argc, char** argv)
             CK(cudaMemcpy(&e, d_verr, sizeof(e), cudaMemcpyDeviceToHost));
             total += e;
         }
+        // A check cut short by a stop signal proves nothing either way. With a
+        // delay, a check takes several seconds, so a stop almost always lands
+        // mid-check: don't report it, count it, or let it touch the marker.
+        if (g_stop) break;
         verify_passes++;
 
         int temp = gpu_temp_c();

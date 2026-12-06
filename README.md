@@ -100,8 +100,8 @@ It holds until killed. Then verify what's left is clean, in another shell:
 | `--verify-iters N` | 200 | Sweep iterations per watchdog pass |
 | `--warn-after N` | 3600 | **Hot** seconds with no reproduction before warning |
 | `--hot-c N` | 60 | Temperature at or above which absence of the fault is meaningful |
-| `--verify-delay-ms N` | 0 | Watchdog: wait between writing held memory and reading it back (see below) |
-| `--verify-flush-mib N` | 0 | Watchdog: scratch written first so the read comes from VRAM, not L2; `-1` = 4× the card's L2 |
+| `--verify-delay-ms N` | 30 | Watchdog: wait between writing held memory and reading it back (see below) |
+| `--verify-flush-mib N` | -1 | Watchdog: scratch written first so the read comes from VRAM, not L2; `-1` = 4× the card's L2, `0` = off |
 | `--allow-clean` | off | Exit 0 instead of 4 when no fault is found |
 | `--ready-file P` | — | Write a marker once the quarantine is active |
 
@@ -143,7 +143,7 @@ run: `verify_delay_ms`, `verify_flush_mib`.
 
 #### Making the re-check reach the defective cell
 
-By default the watchdog writes the held chunks and reads them straight back.
+The watchdog used to write the held chunks and read them straight back.
 [@pajitosingh found](https://github.com/JoshBolding/gpu-vram-quarantine/issues/8)
 two ways that misses a fault the full search catches:
 
@@ -154,20 +154,23 @@ two ways that misses a fault the full search catches:
   it passes. The search never has this problem: it fills the whole card before
   checking, so each word waits about one pass (~30 ms on a 3090).
 
-On their card (a 3090 with a cell that drops a 1 after a few ms), the default
-watchdog reported "no reproduction" on every check, while pushing the held chunk
-out of L2 and waiting 30 ms made every all-ones pass fail. Turn both on with:
+So the watchdog now pushes the held chunks out of L2 and waits 30 ms before
+reading them back. On their card (a 3090 with a cell that drops a 1 after a few
+ms), the old watchdog caught the fault in 0 of 12 checks. With the flush and a
+30 ms delay it caught it in 14 of 14, with about 85 errors per 200-pass check.
+A 50 ms delay (8 of 8) caught nothing more and made each check slower.
+To get the old behaviour back:
 
 ```bash
-./vrampill ... --verify-flush-mib -1 --verify-delay-ms 30
+./vrampill ... --verify-flush-mib 0 --verify-delay-ms 0
 ```
 
 Cost on a 3090: the scratch buffer is 24 MiB (4× L2), allocated once when the
 quarantine starts. On Ada it is 256–288 MiB, so pass a smaller `--verify-flush-mib`
 there if that matters. Each check then takes about `--verify-iters` × the delay
-(200 × 30 ms ≈ 6 s), almost all of it asleep. Both are off by default while
-this is validated on a temperature-gated card; a check that finds nothing is
-still only counted toward a warning while the card is hot.
+(200 × 30 ms ≈ 6 s), almost all of it asleep. A check that finds nothing is
+still only counted toward a warning while the card is hot, and a check cut short
+by a stop signal is not reported at all.
 
 ### Confirmed vs unconfirmed
 
